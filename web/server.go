@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/hitraa/siyi-sdk-go/pkg/assistant"
 	"github.com/hitraa/siyi-sdk-go/pkg/discovery"
 	"github.com/hitraa/siyi-sdk-go/pkg/media"
 	"github.com/hitraa/siyi-sdk-go/pkg/models"
@@ -292,6 +293,7 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("/api/config/ip", s.handleConfigIP)
 	mux.HandleFunc("/api/discover", s.handleDiscover)
 	mux.HandleFunc("/api/connect", s.handleConnect)
+	mux.HandleFunc("/api/assistant/command", s.handleAssistantCommand)
 	mux.HandleFunc("/api/gimbal/rotate", s.handleGimbalRotate)
 	mux.HandleFunc("/api/gimbal/center", s.handleGimbalCenter)
 	mux.HandleFunc("/api/gimbal/mode", s.handleGimbalMode)
@@ -1541,6 +1543,62 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		"mode":      mode,
 		"target":    target,
 		"connected": connected,
+	})
+}
+
+func (s *Server) handleAssistantCommand(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	client := s.getClientOrError(w)
+	if client == nil {
+		return
+	}
+
+	var req struct {
+		Action  string `json:"action"`
+		Enabled bool   `json:"enabled"`
+		Value   uint8  `json:"value"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	var frame assistant.Frame
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "sport_mode":
+		frame = assistant.BuildSetSportMode(req.Enabled)
+	case "follow_speed":
+		frame = assistant.BuildSetFollowSpeed(req.Value)
+	case "vbr":
+		frame = assistant.BuildSetCameraVBR(req.Enabled)
+	case "sub_sync_rec":
+		frame = assistant.BuildSetSubStreamSyncRec(req.Enabled)
+	case "auto_record":
+		frame = assistant.BuildSetAutoRecordOnBoot(req.Enabled)
+	case "camera_label":
+		frame = assistant.BuildSetCameraLabel(req.Enabled)
+	case "ir_zoom_linkage":
+		frame = assistant.BuildSetIRZoomLinkage(req.Enabled)
+	case "imu_gyro_cali":
+		frame = assistant.BuildIMUGyroCalibration(req.Value)
+	case "acc_cali":
+		frame = assistant.BuildACCCalibration(req.Value)
+	default:
+		http.Error(w, "unknown assistant action", http.StatusBadRequest)
+		return
+	}
+
+	if err := client.SendRaw(r.Context(), frame.Encode()); err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	writeJSON(w, map[string]interface{}{
+		"status": "ok",
+		"action": req.Action,
 	})
 }
 

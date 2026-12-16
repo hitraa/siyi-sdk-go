@@ -460,6 +460,38 @@
                     </div>
                 </div>
 
+                <!-- 7b. Extended Configuration Controls -->
+                <div class="control-card settings-card">
+                    <h3><i class="fas fa-microchip"></i> Extended Controls</h3>
+                    <p class="subtitle" style="margin-bottom: 12px">Extended gimbal &amp; camera configuration (Sport Mode, VBR, Sub-Stream Sync Rec, Follow Speed, Calibration).</p>
+                    <div class="form-grid-2" style="margin-bottom: 10px">
+                        <div class="input-group">
+                            <label>Gimbal Follow Speed (1–100)</label>
+                            <div style="display: flex; gap: 6px">
+                                <input type="number" id="ext-follow-speed" min="1" max="100" value="50" />
+                                <button class="btn btn-sm btn-primary" id="btn-ext-follow-speed">Set</button>
+                            </div>
+                        </div>
+                        <div class="input-group">
+                            <label>Calibration</label>
+                            <div style="display: flex; gap: 6px">
+                                <button class="btn btn-sm" id="btn-ext-imu-cali" title="Start IMU/Gyro Calibration">IMU Cal</button>
+                                <button class="btn btn-sm" id="btn-ext-acc-cali" title="Start ACC Calibration">ACC Cal</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="grid-controls">
+                        <button class="btn btn-sm" id="btn-ext-sport-on">Sport Mode: ON</button>
+                        <button class="btn btn-sm" id="btn-ext-sport-off">Sport Mode: OFF</button>
+                        <button class="btn btn-sm" id="btn-ext-vbr-on">Bitrate: VBR</button>
+                        <button class="btn btn-sm" id="btn-ext-vbr-off">Bitrate: CBR</button>
+                        <button class="btn btn-sm" id="btn-ext-syncrec-on">Sub Sync Rec: ON</button>
+                        <button class="btn btn-sm" id="btn-ext-autorec-on">Auto Record: ON</button>
+                        <button class="btn btn-sm" id="btn-ext-label-on">Label: ON</button>
+                        <button class="btn btn-sm" id="btn-ext-irlink-on">IR Zoom Link: ON</button>
+                    </div>
+                </div>
+
                 <!-- 8. Danger Zone -->
                 <div class="control-card settings-card danger-card">
                     <h3 style="color: var(--danger)"><i class="fas fa-exclamation-triangle"></i> Danger Zone</h3>

@@ -155,6 +155,30 @@ class SIYIApp {
             btn.onclick = () => this.setConnMode(btn.dataset.connMode);
         });
 
+        // Assistant Extended Controls
+        const extCmd = (action, enabled = false, value = 0) =>
+            this.post('/api/assistant/command', { action, enabled, value }).then((r) => {
+                if (r?.status === 'ok') this.toast(`Sent ${action}`);
+            });
+        const bindExt = (id, fn) => {
+            const el = document.getElementById(id);
+            if (el) el.onclick = fn;
+        };
+        bindExt('btn-ext-follow-speed', () => {
+            const val = parseInt(document.getElementById('ext-follow-speed')?.value || '50', 10);
+            extCmd('follow_speed', true, val);
+        });
+        bindExt('btn-ext-imu-cali', () => extCmd('imu_gyro_cali', true, 1));
+        bindExt('btn-ext-acc-cali', () => extCmd('acc_cali', true, 1));
+        bindExt('btn-ext-sport-on', () => extCmd('sport_mode', true));
+        bindExt('btn-ext-sport-off', () => extCmd('sport_mode', false));
+        bindExt('btn-ext-vbr-on', () => extCmd('vbr', true));
+        bindExt('btn-ext-vbr-off', () => extCmd('vbr', false));
+        bindExt('btn-ext-syncrec-on', () => extCmd('sub_sync_rec', true));
+        bindExt('btn-ext-autorec-on', () => extCmd('auto_record', true));
+        bindExt('btn-ext-label-on', () => extCmd('camera_label', true));
+        bindExt('btn-ext-irlink-on', () => extCmd('ir_zoom_linkage', true));
+
         // Gimbal controls
         document.getElementById('center-btn').onclick = () => this.post('/api/gimbal/center');
         document.getElementById('downward-btn').onclick = () =>
