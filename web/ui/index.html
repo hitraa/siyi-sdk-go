@@ -45,10 +45,10 @@
                     <span id="connection-indicator" class="indicator online"></span>
                     <span id="camera-status">CONNECTED</span>
                 </div>
-                <div class="status-item">
-                    <i class="fas fa-microchip"></i>
+                <button class="btn btn-sm" id="open-connect-btn" title="Connect / Auto-Detect Device">
+                    <i class="fas fa-plug"></i>
                     <span id="camera-ip-display">192.168.144.25</span>
-                </div>
+                </button>
                 <div class="status-item divider-left">
                     <input type="checkbox" id="config-live-view-toggle" checked style="width: auto; cursor: pointer" />
                     <label for="config-live-view-toggle" style="font-size: 0.85rem; cursor: pointer">Live View</label>
@@ -62,6 +62,36 @@
         <!-- DASHBOARD VIEW -->
         <main id="dashboard-view">
             <div class="viewport-section">
+                <div class="feed-bar">
+                    <div class="feed-tabs">
+                        <button class="btn btn-sm active" id="feed-main-btn" data-feed="main" title="Main Stream (/video1)">
+                            <i class="fas fa-video"></i> Main
+                        </button>
+                        <button class="btn btn-sm" id="feed-sub-btn" data-feed="sub" title="Sub Stream (/video2)">
+                            <i class="fas fa-film"></i> Sub
+                        </button>
+                        <button class="btn btn-sm" id="feed-legacy-btn" data-feed="legacy" title="Legacy Stream (/main.264)">
+                            <i class="fas fa-broadcast-tower"></i> Legacy
+                        </button>
+                    </div>
+                    <div class="feed-actions">
+                        <select id="quick-stitch-select" class="feed-select" title="Camera Video Stitching / Sensor Mode">
+                            <option value="">Sensor Mode...</option>
+                            <option value="0">Stitching (Zoom + Wide)</option>
+                            <option value="1">Main: Zoom / Sub: Wide</option>
+                            <option value="2">Main: Wide / Sub: Zoom</option>
+                            <option value="3">Wide Only (Sub)</option>
+                            <option value="4">Main: Zoom / Sub: Thermal</option>
+                            <option value="5">Main: Thermal / Sub: Zoom</option>
+                            <option value="6">Main: Wide / Sub: Thermal</option>
+                            <option value="7">Main: Thermal / Sub: Wide</option>
+                        </select>
+                        <span id="stream-health-badge" class="badge">LIVE</span>
+                        <button class="btn btn-sm" id="reconnect-stream-btn" title="Reconnect Video Stream">
+                            <i class="fas fa-sync-alt"></i>
+                        </button>
+                    </div>
+                </div>
                 <div class="video-container">
                     <img id="video-stream" src="/api/stream/video" alt="Video Stream" />
                     <div class="video-overlay">
@@ -444,6 +474,69 @@
                 </div>
             </div>
         </section>
+
+        <!-- Connection & Auto-Detect Modal -->
+        <div id="connect-modal" class="modal-backdrop">
+            <div class="modal-card">
+                <div class="modal-header">
+                    <h3><i class="fas fa-plug"></i> Connect / Auto-Detect Device</h3>
+                    <button class="btn btn-icon" id="close-connect-btn"><i class="fas fa-times"></i></button>
+                </div>
+                <div class="modal-body">
+                    <div class="discover-row">
+                        <button class="btn btn-primary btn-sm" id="btn-auto-detect">
+                            <i class="fas fa-radar"></i> <i class="fas fa-search"></i> Auto-Detect Devices
+                        </button>
+                        <span id="discover-status" class="subtitle"></span>
+                    </div>
+                    <div id="discovered-list" class="discovered-list"></div>
+
+                    <div class="tabs" style="margin: 14px 0 10px">
+                        <button class="btn btn-sm active" id="conn-tab-udp" data-conn-mode="udp">UDP (IP)</button>
+                        <button class="btn btn-sm" id="conn-tab-tcp" data-conn-mode="tcp">TCP (IP)</button>
+                        <button class="btn btn-sm" id="conn-tab-serial" data-conn-mode="serial">Serial / UART</button>
+                    </div>
+
+                    <div id="conn-ip-fields" class="form-grid-2">
+                        <div class="input-group">
+                            <label>Camera IP</label>
+                            <input type="text" id="conn-ip-input" value="192.168.144.25" placeholder="192.168.144.25" />
+                        </div>
+                        <div class="input-group">
+                            <label>Port</label>
+                            <input type="number" id="conn-port-input" value="37260" />
+                        </div>
+                    </div>
+
+                    <div id="conn-serial-fields" class="form-grid-2" style="display: none">
+                        <div class="input-group">
+                            <label>Serial Port</label>
+                            <select id="conn-serial-select">
+                                <option value="">Click Auto-Detect...</option>
+                            </select>
+                        </div>
+                        <div class="input-group">
+                            <label>Baud Rate</label>
+                            <select id="conn-baud-select">
+                                <option value="115200" selected>115200</option>
+                                <option value="57600">57600</option>
+                                <option value="230400">230400</option>
+                                <option value="921600">921600</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="input-group" style="margin-top: 10px">
+                        <label>Custom RTSP URL (Optional)</label>
+                        <input type="text" id="conn-rtsp-input" placeholder="Leave blank for automatic RTSP URL" />
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button class="btn btn-sm" id="cancel-connect-btn">Cancel</button>
+                    <button class="btn btn-primary btn-sm" id="submit-connect-btn">Connect</button>
+                </div>
+            </div>
+        </div>
 
         <script src="/static/app.js"></script>
     </body>

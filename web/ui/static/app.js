@@ -6,6 +6,9 @@ class SIYIApp {
         this.currentPath = '';
         this.theme = localStorage.getItem('theme') || 'dark';
         this.liveViewEnabled = localStorage.getItem('liveViewEnabled') !== 'false';
+        this.activeFeed = 'main';
+        this.connMode = 'udp';
+        this.lastStreamRefresh = 0;
         this.init();
     }
 
@@ -15,6 +18,7 @@ class SIYIApp {
         this.setupJoystick();
         this.connectWebSocket();
         this.loadInitialData();
+        this.startStreamWatchdog();
     }
 
     toast(msg, type = 'success') {
@@ -118,6 +122,38 @@ class SIYIApp {
             this.liveViewEnabled = e.target.checked;
             this.updateLiveView();
         };
+
+        // Feed switcher & stream controls
+        document.querySelectorAll('[data-feed]').forEach((btn) => {
+            btn.onclick = () => this.selectFeed(btn.dataset.feed);
+        });
+        const reconnectBtn = document.getElementById('reconnect-stream-btn');
+        if (reconnectBtn) {
+            reconnectBtn.onclick = () => this.refreshVideoStream(true);
+        }
+        const quickStitch = document.getElementById('quick-stitch-select');
+        if (quickStitch) {
+            quickStitch.onchange = async (e) => {
+                if (e.target.value === '') return;
+                await this.post('/api/camera/stitching', { mode: parseInt(e.target.value, 10) });
+            };
+        }
+
+        // Connection & Auto-Detect modal
+        const openConnBtn = document.getElementById('open-connect-btn');
+        if (openConnBtn) openConnBtn.onclick = () => this.openConnectModal();
+        const closeConnBtn = document.getElementById('close-connect-btn');
+        if (closeConnBtn) closeConnBtn.onclick = () => this.closeConnectModal();
+        const cancelConnBtn = document.getElementById('cancel-connect-btn');
+        if (cancelConnBtn) cancelConnBtn.onclick = () => this.closeConnectModal();
+        const autoDetectBtn = document.getElementById('btn-auto-detect');
+        if (autoDetectBtn) autoDetectBtn.onclick = () => this.runAutoDetect();
+        const submitConnBtn = document.getElementById('submit-connect-btn');
+        if (submitConnBtn) submitConnBtn.onclick = () => this.submitConnect();
+
+        document.querySelectorAll('[data-conn-mode]').forEach((btn) => {
+            btn.onclick = () => this.setConnMode(btn.dataset.connMode);
+        });
 
         // Gimbal controls
         document.getElementById('center-btn').onclick = () => this.post('/api/gimbal/center');
@@ -583,6 +619,168 @@ class SIYIApp {
             return;
         await this.post('/api/system/reboot', { camera, gimbal });
         this.toast('Reboot command sent');
+    }
+
+    async selectFeed(feed) {
+        this.activeFeed = feed;
+        document.querySelectorAll('[data-feed]').forEach((btn) => {
+            btn.classList.toggle('active', btn.dataset.feed === feed);
+        });
+        const res = await this.post('/api/stream/select', { feed });
+        if (res && res.status === 'ok') {
+            this.toast(`Switched to ${feed.toUpperCase()} feed`);
+            this.refreshVideoStream(true);
+        }
+    }
+
+    refreshVideoStream(force = false) {
+        if (!this.liveViewEnabled) return;
+        const now = Date.now();
+        if (!force && now - this.lastStreamRefresh < 4000) return;
+        this.lastStreamRefresh = now;
+        const stream = document.getElementById('video-stream');
+        if (stream) {
+            stream.src = `/api/stream/video?t=${now}`;
+        }
+    }
+
+    startStreamWatchdog() {
+        setInterval(async () => {
+            try {
+                const st = await this.get('/api/stream/status');
+                if (!st) return;
+
+                const ipEl = document.getElementById('camera-ip-display');
+                if (ipEl && (st.target || st.camera_ip)) {
+                    ipEl.innerText = st.target || st.camera_ip;
+                }
+
+                if (st.active_feed) {
+                    this.activeFeed = st.active_feed;
+                    document.querySelectorAll('[data-feed]').forEach((btn) => {
+                        btn.classList.toggle('active', btn.dataset.feed === st.active_feed);
+                    });
+                }
+
+                const badge = document.getElementById('stream-health-badge');
+                if (badge) {
+                    if (!this.liveViewEnabled || !st.streaming) {
+                        badge.innerText = 'OFF';
+                        badge.style.color = 'var(--text-dim)';
+                    } else if (st.last_frame_age_ms >= 0 && st.last_frame_age_ms < 4000) {
+                        badge.innerText = 'LIVE';
+                        badge.style.color = 'var(--success, #10b981)';
+                    } else {
+                        badge.innerText = 'CONNECTING';
+                        badge.style.color = 'var(--warning, #f59e0b)';
+                    }
+                }
+
+                if (
+                    this.liveViewEnabled &&
+                    st.streaming &&
+                    st.last_frame_age_ms > 5000 &&
+                    !document.hidden
+                ) {
+                    this.refreshVideoStream(false);
+                }
+            } catch (_) {
+                // ignore transient errors
+            }
+        }, 3000);
+    }
+
+    openConnectModal() {
+        const modal = document.getElementById('connect-modal');
+        if (modal) modal.classList.add('active');
+        this.runAutoDetect();
+    }
+
+    closeConnectModal() {
+        const modal = document.getElementById('connect-modal');
+        if (modal) modal.classList.remove('active');
+    }
+
+    setConnMode(mode) {
+        this.connMode = mode;
+        document.querySelectorAll('[data-conn-mode]').forEach((btn) => {
+            btn.classList.toggle('active', btn.dataset.connMode === mode);
+        });
+        const ipFields = document.getElementById('conn-ip-fields');
+        const serialFields = document.getElementById('conn-serial-fields');
+        if (ipFields) ipFields.style.display = mode === 'serial' ? 'none' : 'grid';
+        if (serialFields) serialFields.style.display = mode === 'serial' ? 'grid' : 'none';
+    }
+
+    async runAutoDetect() {
+        const statusEl = document.getElementById('discover-status');
+        const listEl = document.getElementById('discovered-list');
+        if (statusEl) statusEl.innerText = 'Scanning network & serial ports...';
+        if (listEl) listEl.innerHTML = '';
+
+        const res = await this.get('/api/discover');
+        const devices = res?.devices || [];
+        const serialPorts = res?.serial_ports || [];
+
+        const serialSel = document.getElementById('conn-serial-select');
+        if (serialSel) {
+            serialSel.innerHTML =
+                serialPorts.length > 0
+                    ? serialPorts.map((p) => `<option value="${p}">${p}</option>`).join('')
+                    : '<option value="">No serial ports found</option>';
+        }
+
+        if (statusEl) {
+            statusEl.innerText = `Found ${devices.length} IP device(s), ${serialPorts.length} serial port(s)`;
+        }
+
+        if (listEl) {
+            if (devices.length === 0) {
+                listEl.innerHTML =
+                    '<div class="subtitle" style="padding: 6px 0">No SIYI cameras discovered via UDP broadcast. Enter IP or select Serial below.</div>';
+            } else {
+                listEl.innerHTML = devices
+                    .map(
+                        (d) => `
+                    <div class="discovered-item">
+                        <div>
+                            <strong>${d.model_name || 'SIYI Camera'}</strong>
+                            <span class="subtitle" style="margin-left: 8px">${d.ip} (${d.hardware_id || ''})</span>
+                        </div>
+                        <button class="btn btn-primary btn-sm" onclick="window.siyiApp.quickConnectIP('${d.ip}')">Connect</button>
+                    </div>`,
+                    )
+                    .join('');
+            }
+        }
+    }
+
+    async quickConnectIP(ip) {
+        const ipInput = document.getElementById('conn-ip-input');
+        if (ipInput) ipInput.value = ip;
+        this.setConnMode('udp');
+        await this.submitConnect();
+    }
+
+    async submitConnect() {
+        const payload = {
+            mode: this.connMode,
+            ip: document.getElementById('conn-ip-input')?.value.trim() || '',
+            port: parseInt(document.getElementById('conn-port-input')?.value || '37260', 10),
+            serial_port: document.getElementById('conn-serial-select')?.value || '',
+            baud: parseInt(document.getElementById('conn-baud-select')?.value || '115200', 10),
+            rtsp_url: document.getElementById('conn-rtsp-input')?.value.trim() || '',
+        };
+        const res = await this.post('/api/connect', payload);
+        if (res && res.status === 'ok') {
+            this.toast(`Connecting via ${payload.mode.toUpperCase()} (${res.target || payload.ip})...`);
+            this.closeConnectModal();
+            setTimeout(() => {
+                this.loadAllSettings(true);
+                this.loadMedia();
+                this.refreshVideoStream(true);
+            }, 600);
+        }
     }
 }
 

@@ -20,44 +20,58 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/hitraa/siyi-sdk-go/pkg/discovery"
 	"github.com/hitraa/siyi-sdk-go/pkg/media"
 	"github.com/hitraa/siyi-sdk-go/pkg/models"
 	"github.com/hitraa/siyi-sdk-go/pkg/protocol"
 	"github.com/hitraa/siyi-sdk-go/pkg/siyi"
 	"github.com/hitraa/siyi-sdk-go/pkg/stream"
 	"github.com/hitraa/siyi-sdk-go/web/ui"
+	"go.bug.st/serial"
 )
 
 // Server is the web UI control server for SIYI gimbal cameras.
 type Server struct {
 	port       int
 	cameraIP   string
+	transport  string
+	serialPort string
+	baudRate   int
+	autoDetect bool
 	logger     *slog.Logger
 	httpServer *http.Server
 
 	mu          sync.RWMutex
 	client      *siyi.Client
 	mediaClient *media.Client
-	stream      *stream.Stream
 	connected   bool
+	connTarget  string
+	cameraGen   models.CameraGeneration
 
 	attMu    sync.RWMutex
 	attitude map[string]float64
 
 	frameMu     sync.RWMutex
 	latestFrame []byte
+	lastFrameAt time.Time
 	frameSubs   map[chan struct{}]struct{}
 	videoCancel context.CancelFunc
 	rtspURL     string
+	activeFeed  string
+	streamOn    bool
 
 	upgrader websocket.Upgrader
 }
 
 // Config holds options for Server.
 type Config struct {
-	Port     int
-	CameraIP string
-	Logger   *slog.Logger
+	Port       int
+	CameraIP   string
+	Transport  string // "udp", "tcp", or "serial"
+	SerialPort string
+	BaudRate   int
+	AutoDetect bool
+	Logger     *slog.Logger
 }
 
 // NewServer creates a new Web UI Server.
@@ -68,6 +82,16 @@ func NewServer(cfg Config) *Server {
 	if cfg.CameraIP == "" {
 		cfg.CameraIP = protocol.DefaultIP
 	}
+	if cfg.Transport == "" {
+		if cfg.SerialPort != "" {
+			cfg.Transport = "serial"
+		} else {
+			cfg.Transport = "udp"
+		}
+	}
+	if cfg.BaudRate <= 0 {
+		cfg.BaudRate = protocol.DefaultBaudRate
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -75,24 +99,74 @@ func NewServer(cfg Config) *Server {
 	return &Server{
 		port:        cfg.Port,
 		cameraIP:    cfg.CameraIP,
+		transport:   cfg.Transport,
+		serialPort:  cfg.SerialPort,
+		baudRate:    cfg.BaudRate,
+		autoDetect:  cfg.AutoDetect,
 		logger:      cfg.Logger,
 		mediaClient: media.NewClient(cfg.CameraIP),
 		attitude:    map[string]float64{"yaw": 0, "pitch": 0, "roll": 0},
 		frameSubs:   make(map[chan struct{}]struct{}),
+		activeFeed:  "main",
+		streamOn:    true,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
 	}
 }
 
-// Initialize connects to camera and starts background telemetry/streaming.
+// Initialize connects to camera via UDP and starts background telemetry/streaming.
 func (s *Server) Initialize(ctx context.Context, ip string) error {
 	client, err := siyi.ConnectUDP(ctx, ip, protocol.DefaultUDPPort)
 	if err != nil {
-		s.logger.Warn("initial connection failed, watchdog will retry", "ip", ip, "err", err)
+		s.logger.Warn("initial UDP connection failed, watchdog will retry", "ip", ip, "err", err)
 	}
+	return s.attachClient(ctx, client, err == nil, "udp", ip, ip)
+}
 
-	medCli := media.NewClient(ip)
+// InitializeTCP connects to camera via TCP and starts background telemetry/streaming.
+func (s *Server) InitializeTCP(ctx context.Context, ip string, port int) error {
+	if port <= 0 {
+		port = protocol.DefaultTCPPort
+	}
+	client, err := siyi.ConnectTCP(ctx, ip, port)
+	if err != nil {
+		s.logger.Warn("TCP connection failed", "ip", ip, "port", port, "err", err)
+	}
+	return s.attachClient(ctx, client, err == nil, "tcp", fmt.Sprintf("%s:%d", ip, port), ip)
+}
+
+// InitializeSerial connects to camera via Serial/UART and starts background telemetry.
+func (s *Server) InitializeSerial(ctx context.Context, port string, baud int) error {
+	if baud <= 0 {
+		baud = protocol.DefaultBaudRate
+	}
+	client, err := siyi.ConnectSerial(ctx, port, baud)
+	if err != nil {
+		s.logger.Warn("serial connection failed", "port", port, "baud", baud, "err", err)
+	}
+	s.mu.RLock()
+	rtspIP := s.cameraIP
+	s.mu.RUnlock()
+	return s.attachClient(ctx, client, err == nil, "serial", fmt.Sprintf("%s@%d", port, baud), rtspIP)
+}
+
+// AutoDetectAndConnect probes the local network for SIYI cameras and connects to the first one found.
+func (s *Server) AutoDetectAndConnect(ctx context.Context) bool {
+	devices := discoverAllDevices(ctx, 1500*time.Millisecond)
+	if len(devices) > 0 {
+		s.logger.Info("auto-detected SIYI camera", "ip", devices[0].IP, "model", devices[0].ModelName)
+		_ = s.Initialize(ctx, devices[0].IP)
+		return true
+	}
+	return false
+}
+
+func (s *Server) attachClient(ctx context.Context, client *siyi.Client, ok bool, transportMode, target, rtspIP string) error {
+	if rtspIP == "" {
+		rtspIP = protocol.DefaultIP
+	}
+	medCli := media.NewClient(rtspIP)
 	gen := models.CameraGenerationOld
 	if client != nil {
 		hwCtx, hwCancel := context.WithTimeout(ctx, 1*time.Second)
@@ -103,28 +177,38 @@ func (s *Server) Initialize(ctx context.Context, ip string) error {
 		}
 		hwCancel()
 	}
-	rtspURL := stream.BuildRTSPURL(ip, models.StreamTypeMain, gen)
-	str := stream.New(stream.Config{
-		RTSPURL: rtspURL,
-	})
 
 	s.mu.Lock()
-	s.cameraIP = ip
-	s.rtspURL = rtspURL
+	s.cameraIP = rtspIP
+	s.transport = transportMode
+	s.connTarget = target
+	s.cameraGen = gen
 	oldClient := s.client
-	oldStream := s.stream
 	s.client = client
 	s.mediaClient = medCli
-	s.stream = str
-	s.connected = (err == nil)
+	s.connected = ok
 	s.mu.Unlock()
+
+	s.frameMu.Lock()
+	feed := s.activeFeed
+	if gen == models.CameraGenerationOld && (feed == "main" || feed == "sub") {
+		feed = "legacy"
+		s.activeFeed = feed
+	} else if gen == models.CameraGenerationNew && feed == "legacy" {
+		feed = "main"
+		s.activeFeed = feed
+	}
+	streamOn := s.streamOn
+	s.frameMu.Unlock()
+
+	rtspURL := buildFeedURL(rtspIP, feed, gen)
+	s.frameMu.Lock()
+	s.rtspURL = rtspURL
+	s.frameMu.Unlock()
 
 	s.stopVideoPipeline()
 	if oldClient != nil {
 		_ = oldClient.Close()
-	}
-	if oldStream != nil {
-		_ = oldStream.Stop()
 	}
 
 	if client != nil {
@@ -142,15 +226,42 @@ func (s *Server) Initialize(ctx context.Context, ip string) error {
 		}()
 	}
 
-	_ = str.Start(context.Background())
-	s.startVideoPipeline(rtspURL)
+	if streamOn && rtspURL != "" {
+		s.startVideoPipeline(rtspURL)
+	}
 	return nil
+}
+
+func buildFeedURL(ip, feed string, gen models.CameraGeneration) string {
+	switch feed {
+	case "sub":
+		return stream.BuildRTSPURL(ip, models.StreamTypeSub, models.CameraGenerationNew)
+	case "legacy":
+		return stream.BuildRTSPURL(ip, models.StreamTypeMain, models.CameraGenerationOld)
+	case "main":
+		return stream.BuildRTSPURL(ip, models.StreamTypeMain, gen)
+	default:
+		return stream.BuildRTSPURL(ip, models.StreamTypeMain, gen)
+	}
 }
 
 // Start runs the HTTP server.
 func (s *Server) Start(ctx context.Context) error {
 	go func() {
-		_ = s.Initialize(ctx, s.cameraIP)
+		if s.serialPort != "" {
+			_ = s.InitializeSerial(ctx, s.serialPort, s.baudRate)
+			return
+		}
+		if s.autoDetect {
+			if s.AutoDetectAndConnect(ctx) {
+				return
+			}
+		}
+		if s.transport == "tcp" {
+			_ = s.InitializeTCP(ctx, s.cameraIP, protocol.DefaultTCPPort)
+		} else {
+			_ = s.Initialize(ctx, s.cameraIP)
+		}
 	}()
 
 	mux := http.NewServeMux()
@@ -179,6 +290,8 @@ func (s *Server) Start(ctx context.Context) error {
 
 	// REST API Endpoints
 	mux.HandleFunc("/api/config/ip", s.handleConfigIP)
+	mux.HandleFunc("/api/discover", s.handleDiscover)
+	mux.HandleFunc("/api/connect", s.handleConnect)
 	mux.HandleFunc("/api/gimbal/rotate", s.handleGimbalRotate)
 	mux.HandleFunc("/api/gimbal/center", s.handleGimbalCenter)
 	mux.HandleFunc("/api/gimbal/mode", s.handleGimbalMode)
@@ -207,6 +320,8 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("/api/media/download", s.handleMediaDownload)
 	mux.HandleFunc("/api/media/download-all", s.handleMediaDownloadAll)
 	mux.HandleFunc("/api/stream/toggle", s.handleStreamToggle)
+	mux.HandleFunc("/api/stream/select", s.handleStreamSelect)
+	mux.HandleFunc("/api/stream/status", s.handleStreamStatus)
 	mux.HandleFunc("/ws/attitude", s.handleWebSocketAttitude)
 	mux.HandleFunc("/api/stream/video", s.handleStreamVideo)
 
@@ -228,9 +343,6 @@ func (s *Server) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	if s.client != nil {
 		_ = s.client.Close()
-	}
-	if s.stream != nil {
-		_ = s.stream.Stop()
 	}
 	srv := s.httpServer
 	s.mu.Unlock()
@@ -1188,27 +1300,248 @@ func (s *Server) handleStreamToggle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.mu.Lock()
-	str := s.stream
+	s.frameMu.Lock()
+	s.streamOn = enabled
 	rtspURL := s.rtspURL
-	s.mu.Unlock()
+	s.frameMu.Unlock()
 
 	if enabled {
-		if str != nil && !str.IsRunning() {
-			_ = str.Start(context.Background())
-		}
 		if rtspURL != "" {
 			s.startVideoPipeline(rtspURL)
 		}
 	} else {
 		s.stopVideoPipeline()
-		if str != nil && str.IsRunning() {
-			_ = str.Stop()
+	}
+
+	writeJSON(w, map[string]interface{}{"status": "ok", "enabled": enabled})
+}
+
+func (s *Server) handleStreamSelect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Feed    string `json:"feed"`
+		RTSPURL string `json:"rtsp_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	s.mu.RLock()
+	ip := s.cameraIP
+	gen := s.cameraGen
+	s.mu.RUnlock()
+
+	feed := strings.ToLower(strings.TrimSpace(req.Feed))
+	if feed == "" {
+		feed = "main"
+	}
+
+	var rtspURL string
+	if req.RTSPURL != "" {
+		feed = "custom"
+		rtspURL = strings.TrimSpace(req.RTSPURL)
+	} else {
+		// Explicit "main" or "sub" forces new-gen /video1 or /video2 when selected by user
+		switch feed {
+		case "main":
+			rtspURL = stream.BuildRTSPURL(ip, models.StreamTypeMain, models.CameraGenerationNew)
+		case "sub":
+			rtspURL = stream.BuildRTSPURL(ip, models.StreamTypeSub, models.CameraGenerationNew)
+		case "legacy":
+			rtspURL = stream.BuildRTSPURL(ip, models.StreamTypeMain, models.CameraGenerationOld)
+		default:
+			rtspURL = buildFeedURL(ip, feed, gen)
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "enabled": enabled})
+	s.frameMu.Lock()
+	s.activeFeed = feed
+	s.rtspURL = rtspURL
+	s.latestFrame = nil
+	s.lastFrameAt = time.Time{}
+	streamOn := s.streamOn
+	s.frameMu.Unlock()
+
+	if streamOn {
+		s.startVideoPipeline(rtspURL)
+	}
+
+	writeJSON(w, map[string]interface{}{
+		"status":   "ok",
+		"feed":     feed,
+		"rtsp_url": rtspURL,
+	})
+}
+
+func (s *Server) handleStreamStatus(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	gen := s.cameraGen
+	ip := s.cameraIP
+	connected := s.connected
+	transportMode := s.transport
+	target := s.connTarget
+	s.mu.RUnlock()
+
+	s.frameMu.RLock()
+	feed := s.activeFeed
+	rtspURL := s.rtspURL
+	lastAt := s.lastFrameAt
+	streamOn := s.streamOn
+	s.frameMu.RUnlock()
+
+	var ageMs int64 = -1
+	if !lastAt.IsZero() {
+		ageMs = time.Since(lastAt).Milliseconds()
+	}
+
+	genStr := "old"
+	if gen == models.CameraGenerationNew {
+		genStr = "new"
+	}
+
+	writeJSON(w, map[string]interface{}{
+		"connected":          connected,
+		"transport":          transportMode,
+		"target":             target,
+		"camera_ip":          ip,
+		"generation":         genStr,
+		"active_feed":        feed,
+		"rtsp_url":           rtspURL,
+		"streaming":          streamOn,
+		"last_frame_age_ms":  ageMs,
+	})
+}
+
+func discoverAllDevices(ctx context.Context, timeout time.Duration) []discovery.Device {
+	addrs := []string{"255.255.255.255", "192.168.144.255"}
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		seen    = make(map[string]bool)
+		devices []discovery.Device
+	)
+	for _, addr := range addrs {
+		wg.Add(1)
+		go func(bcast string) {
+			defer wg.Done()
+			found, err := discovery.Discover(ctx, bcast, timeout)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			for _, d := range found {
+				if !seen[d.IP] {
+					seen[d.IP] = true
+					devices = append(devices, d)
+				}
+			}
+			mu.Unlock()
+		}(addr)
+	}
+	wg.Wait()
+	return devices
+}
+
+func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
+	timeout := 1500 * time.Millisecond
+	if q := r.URL.Query().Get("timeout_ms"); q != "" {
+		if ms, err := strconv.Atoi(q); err == nil && ms >= 100 && ms <= 5000 {
+			timeout = time.Duration(ms) * time.Millisecond
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout+300*time.Millisecond)
+	defer cancel()
+
+	devices := discoverAllDevices(ctx, timeout)
+	serialPorts, err := serial.GetPortsList()
+	if err != nil {
+		serialPorts = []string{}
+	}
+
+	writeJSON(w, map[string]interface{}{
+		"devices":      devices,
+		"serial_ports": serialPorts,
+	})
+}
+
+func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Mode       string `json:"mode"`        // "udp", "tcp", "serial"
+		IP         string `json:"ip"`
+		Port       int    `json:"port"`
+		SerialPort string `json:"serial_port"`
+		Baud       int    `json:"baud"`
+		RTSPURL    string `json:"rtsp_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		mode = "udp"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	switch mode {
+	case "serial":
+		if req.SerialPort == "" {
+			http.Error(w, "serial_port is required", http.StatusBadRequest)
+			return
+		}
+		if req.IP != "" {
+			s.mu.Lock()
+			s.cameraIP = req.IP
+			s.mu.Unlock()
+		}
+		_ = s.InitializeSerial(ctx, req.SerialPort, req.Baud)
+	case "tcp":
+		ip := req.IP
+		if ip == "" {
+			ip = protocol.DefaultIP
+		}
+		_ = s.InitializeTCP(ctx, ip, req.Port)
+	default:
+		ip := req.IP
+		if ip == "" {
+			ip = protocol.DefaultIP
+		}
+		_ = s.Initialize(ctx, ip)
+	}
+
+	if req.RTSPURL != "" {
+		s.frameMu.Lock()
+		s.activeFeed = "custom"
+		s.rtspURL = req.RTSPURL
+		streamOn := s.streamOn
+		s.frameMu.Unlock()
+		if streamOn {
+			s.startVideoPipeline(req.RTSPURL)
+		}
+	}
+
+	s.mu.RLock()
+	connected := s.connected
+	target := s.connTarget
+	s.mu.RUnlock()
+
+	writeJSON(w, map[string]interface{}{
+		"status":    "ok",
+		"mode":      mode,
+		"target":    target,
+		"connected": connected,
+	})
 }
 
 func (s *Server) handleWebSocketAttitude(w http.ResponseWriter, r *http.Request) {
@@ -1242,6 +1575,7 @@ func (s *Server) publishFrame(frame []byte) {
 
 	s.frameMu.Lock()
 	s.latestFrame = cp
+	s.lastFrameAt = time.Now()
 	for ch := range s.frameSubs {
 		select {
 		case ch <- struct{}{}:
@@ -1295,48 +1629,84 @@ func (s *Server) runFFmpegMJPEG(ctx context.Context, ffmpegPath, rtspURL string)
 			return
 		}
 
-		cmd := exec.CommandContext(ctx, ffmpegPath,
+		attemptCtx, attemptCancel := context.WithCancel(ctx)
+		cmd := exec.CommandContext(attemptCtx, ffmpegPath,
 			"-hide_banner",
 			"-loglevel", "error",
 			"-rtsp_transport", "tcp",
-			"-fflags", "nobuffer",
+			"-rw_timeout", "5000000",
+			"-fflags", "+nobuffer+discardcorrupt",
 			"-flags", "low_delay",
+			"-err_detect", "ignore_err",
+			"-max_delay", "500000",
 			"-probesize", "500000",
 			"-analyzeduration", "500000",
 			"-i", rtspURL,
 			"-f", "image2pipe",
 			"-vcodec", "mjpeg",
 			"-q:v", "5",
-			"-r", "15",
+			"-r", "20",
 			"pipe:1",
 		)
 
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
+			attemptCancel()
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(2 * time.Second):
+			case <-time.After(1500 * time.Millisecond):
 				continue
 			}
 		}
 
 		if err := cmd.Start(); err != nil {
+			attemptCancel()
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(2 * time.Second):
+			case <-time.After(1500 * time.Millisecond):
 				continue
 			}
 		}
 
+		// Stall watchdog: if no JPEG frame is received for 6 seconds, restart ffmpeg
+		watchdogDone := make(chan struct{})
+		go func(startTime time.Time) {
+			ticker := time.NewTicker(2 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-attemptCtx.Done():
+					return
+				case <-watchdogDone:
+					return
+				case <-ticker.C:
+					s.frameMu.RLock()
+					lastAt := s.lastFrameAt
+					s.frameMu.RUnlock()
+					ref := lastAt
+					if ref.IsZero() || ref.Before(startTime) {
+						ref = startTime
+					}
+					if time.Since(ref) > 6*time.Second {
+						s.logger.Warn("video stream stalled, restarting ffmpeg", "rtsp_url", rtspURL)
+						attemptCancel()
+						return
+					}
+				}
+			}
+		}(time.Now())
+
 		s.readMJPEGStream(stdout)
+		close(watchdogDone)
+		attemptCancel()
 		_ = cmd.Wait()
 
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(2 * time.Second):
+		case <-time.After(1 * time.Second):
 		}
 	}
 }
@@ -1344,6 +1714,7 @@ func (s *Server) runFFmpegMJPEG(ctx context.Context, ffmpegPath, rtspURL string)
 func (s *Server) readMJPEGStream(r io.Reader) {
 	soi := []byte{0xFF, 0xD8}
 	eoi := []byte{0xFF, 0xD9}
+	const maxBufSize = 4 * 1024 * 1024
 
 	var buf []byte
 	chunk := make([]byte, 32*1024)
@@ -1351,6 +1722,10 @@ func (s *Server) readMJPEGStream(r io.Reader) {
 		n, err := r.Read(chunk)
 		if n > 0 {
 			buf = append(buf, chunk[:n]...)
+			if len(buf) > maxBufSize {
+				// Prevent unbounded growth on corrupt stream
+				buf = buf[len(buf)-len(chunk):]
+			}
 			for {
 				start := bytes.Index(buf, soi)
 				if start < 0 {
@@ -1362,12 +1737,17 @@ func (s *Server) readMJPEGStream(r io.Reader) {
 				if start > 0 {
 					buf = buf[start:]
 				}
+				if len(buf) < 4 {
+					break
+				}
 				end := bytes.Index(buf[2:], eoi)
 				if end < 0 {
 					break
 				}
 				frameEnd := 2 + end + 2
-				s.publishFrame(buf[:frameEnd])
+				if frameEnd > 128 {
+					s.publishFrame(buf[:frameEnd])
+				}
 				buf = buf[frameEnd:]
 			}
 		}

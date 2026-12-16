@@ -20,7 +20,9 @@
   - File naming schema (Index / Timestamp), MAVLink/HDMI OSD toggle, video stitching mode (ZT30/ZT6).
   - Weak control mode, UTC time synchronization, SD card format, and camera/gimbal soft reboot.
   - Laser ranging readout, thermal palette & shutter calibration, and AI tracking stream toggle.
-- **RTSP Video Proxy**: Live RTSP-to-MJPEG video stream proxy (`ffmpeg` over TCP, auto-detecting old-gen vs new-gen RTSP URLs).
+- **RTSP Video Proxy & Multi-Feed Switching**: Live RTSP-to-MJPEG video stream proxy (`ffmpeg` over TCP with stall watchdog) supporting switching between Main (`/video1`), Sub (`/video2`), Legacy (`/main.264`), or custom RTSP URLs, plus quick sensor/stitching mode switching.
+- **Built-in Device Discovery & Connection**: Auto-detects SIYI cameras on startup via UDP broadcast (`255.255.255.255` / `192.168.144.255`), enumerates serial ports, and provides an in-app Connect / Auto-Detect modal for UDP, TCP, and Serial/UART connections.
+- **Auto-Launch & Desktop App Mode**: Automatically opens the dashboard in your default browser on startup, or in a standalone borderless window with `-app`.
 - **Media Gallery**: Integrated browser for browsing and downloading photos and videos stored on the camera's TF card (port 82).
 
 ---
@@ -30,8 +32,15 @@
 ### Via Pre-built Binary or `go run`
 
 ```bash
-# Build and run
-go run ./cmd/siyi-web -ip 192.168.144.25 -port 8080
+# Auto-detect camera and open in browser
+go run ./cmd/siyi-web
+
+# Launch in dedicated borderless desktop app window (Chrome/Chromium/Edge)
+go run ./cmd/siyi-web -app
+
+# Connect via explicit IP or Serial
+go run ./cmd/siyi-web -ip 192.168.144.25 -port 8082
+go run ./cmd/siyi-web -serial /dev/ttyUSB0 -baud 115200
 ```
 
 ### Via Makefile
@@ -40,18 +49,24 @@ go run ./cmd/siyi-web -ip 192.168.144.25 -port 8080
 make run-web
 ```
 
-Open your browser at `http://localhost:8080`.
+`siyi-web` automatically opens `http://localhost:8082` in your browser unless `-no-browser` is passed.
 
 ---
 
 ## 3. Command Line Flags
 
-| Flag       | Default          | Description                     |
-| ---------- | ---------------- | ------------------------------- |
-| `-ip`      | `192.168.144.25` | Target gimbal camera IP address |
-| `-port`    | `8080`           | Local HTTP web server port      |
-| `-v`       | `false`          | Print version and exit          |
-| `-version` | `false`          | Print version and exit          |
+| Flag          | Default                        | Description                                                              |
+| ------------- | ------------------------------ | ------------------------------------------------------------------------ |
+| `-ip`         | `""` (auto or `192.168.144.25`)| Target gimbal camera IP address                                          |
+| `-serial`     | `""`                           | Serial device path (e.g. `/dev/ttyUSB0` or `COM3`)                       |
+| `-baud`       | `115200`                       | Serial baud rate                                                         |
+| `-tcp`        | `false`                        | Use TCP instead of UDP for IP connection                                 |
+| `-auto`       | `true`                         | Auto-detect SIYI device on startup when `-ip` and `-serial` are omitted  |
+| `-port`       | `8082`                         | Local HTTP web server port                                               |
+| `-no-browser` | `false`                        | Do not automatically open the Web UI in a browser                        |
+| `-app`        | `false`                        | Launch in a dedicated Chromium/Chrome/Edge `--app` window if available   |
+| `-v`          | `false`                        | Print version and exit                                                   |
+| `-version`    | `false`                        | Print version and exit                                                   |
 
 ---
 
@@ -63,6 +78,10 @@ Open your browser at `http://localhost:8080`.
 | `/ws/attitude`            | `GET`         | WebSocket connection for 10Hz attitude telemetry                                             |
 | `/api/stream/video`       | `GET`         | MJPEG video stream proxy (`multipart/x-mixed-replace`)                                       |
 | `/api/stream/toggle`      | `POST`        | Enable/disable RTSP stream (`?enabled=true\|false` or `{"enable": bool}`)                    |
+| `/api/stream/select`      | `POST`        | Switch active video feed (`{"feed": "main"\|"sub"\|"legacy"}` or `{"rtsp_url": "..."}`)      |
+| `/api/stream/status`      | `GET`         | Current connection target, active feed, RTSP URL, and frame age (`last_frame_age_ms`)        |
+| `/api/discover`           | `GET`         | Probe network via UDP broadcast and list available serial ports (`?timeout_ms=1500`)         |
+| `/api/connect`            | `POST`        | Connect via UDP, TCP, or Serial (`{"mode": "udp"\|"tcp"\|"serial", ...}`)                    |
 | `/api/config/ip`          | `GET`, `POST` | Get or switch target camera IP (`{"ip": "192.168.144.25"}`)                                  |
 | `/api/system/info`        | `GET`         | Camera type and camera/gimbal/zoom firmware versions                                         |
 | `/api/settings`           | `GET`         | Unified snapshot of all current gimbal, camera, stream, and payload settings                 |

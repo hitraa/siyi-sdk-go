@@ -26,7 +26,7 @@ func TestWebServer_Routes(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	defer func() { _ = srv.Stop(ctx) }()
 
-	client := &http.Client{Timeout: 1 * time.Second}
+	client := &http.Client{Timeout: 3 * time.Second}
 
 	// 1. Test Index HTML
 	resp, err := client.Get("http://localhost:18082/")
@@ -87,5 +87,49 @@ func TestWebServer_Routes(t *testing.T) {
 	resp, err = client.Post("http://localhost:18082/api/gimbal/center", "application/json", nil)
 	if err == nil {
 		_ = resp.Body.Close()
+	}
+
+	// 7. Test Stream Select & Status
+	body, _ = json.Marshal(map[string]string{"feed": "sub"})
+	resp, err = client.Post("http://localhost:18082/api/stream/select", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("failed POST /api/stream/select: %v", err)
+	}
+	var selResp map[string]interface{}
+	_ = json.NewDecoder(resp.Body).Decode(&selResp)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || selResp["feed"] != "sub" {
+		t.Errorf("unexpected stream select response: status=%d body=%v", resp.StatusCode, selResp)
+	}
+
+	resp, err = client.Get("http://localhost:18082/api/stream/status")
+	if err != nil {
+		t.Fatalf("failed GET /api/stream/status: %v", err)
+	}
+	var stResp map[string]interface{}
+	_ = json.NewDecoder(resp.Body).Decode(&stResp)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || stResp["active_feed"] != "sub" {
+		t.Errorf("unexpected stream status response: status=%d body=%v", resp.StatusCode, stResp)
+	}
+
+	// 8. Test Discover & Connect
+	resp, err = client.Get("http://localhost:18082/api/discover?timeout_ms=200")
+	if err != nil {
+		t.Fatalf("failed GET /api/discover: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("expected 200 OK for GET /api/discover, got %d", resp.StatusCode)
+	}
+
+	body, _ = json.Marshal(map[string]interface{}{"mode": "udp", "ip": "127.0.0.1"})
+	resp, err = client.Post("http://localhost:18082/api/connect", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("failed POST /api/connect: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("expected 200 OK for POST /api/connect, got %d", resp.StatusCode)
 	}
 }
