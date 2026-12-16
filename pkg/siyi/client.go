@@ -1242,3 +1242,12 @@ func (c *Client) CreateStream(streamType models.StreamType, gen models.CameraGen
 	})
 }
 
+// SendRaw writes pre-encoded wire bytes directly to the underlying transport.
+// Used to transmit extended configuration (0xAA) frames or custom link packets.
+func (c *Client) SendRaw(ctx context.Context, raw []byte) error {
+	if c.transport == nil {
+		return ErrClientClosed
+	}
+	return c.transport.Send(ctx, raw)
+}
+
