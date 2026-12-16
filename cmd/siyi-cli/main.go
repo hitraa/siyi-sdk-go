@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hitraa/siyi-sdk-go"
+	"github.com/hitraa/siyi-sdk-go/pkg/assistant"
 	"github.com/hitraa/siyi-sdk-go/pkg/models"
 	"github.com/hitraa/siyi-sdk-go/pkg/protocol"
 	"github.com/hitraa/siyi-sdk-go/pkg/stream"
@@ -53,6 +54,8 @@ type cliOpts struct {
 	thermalGain  int
 	shutter      bool
 	weakThresh   int
+	extAction    string
+	extVal       int
 }
 
 func main() {
@@ -62,7 +65,7 @@ func main() {
 	flag.StringVar(&o.proto, "proto", "udp", "Protocol (udp, tcp, serial)")
 	flag.StringVar(&o.device, "device", "/dev/ttyUSB0", "Serial device path for -proto serial")
 	flag.IntVar(&o.baud, "baud", protocol.DefaultBaudRate, "Serial baud rate for -proto serial")
-	flag.StringVar(&o.cmd, "cmd", "info", "Command: info, attitude, set-attitude, single-axis, center, rotate, mode, capture, photo, record, zoom, focus, encoding, pic-name, osd, stitching, ip-config, sys-time, sync-time, weak-control, laser, laser-state, ai, thermal, format, reboot, rtsp-url, discover, version")
+	flag.StringVar(&o.cmd, "cmd", "info", "Command: info, attitude, set-attitude, single-axis, center, rotate, mode, capture, photo, record, zoom, focus, encoding, pic-name, osd, stitching, ip-config, sys-time, sync-time, weak-control, laser, laser-state, ai, thermal, ext, format, reboot, rtsp-url, discover, version")
 	showVersion := flag.Bool("v", false, "Print version and exit")
 	showVersionLong := flag.Bool("version", false, "Print version and exit")
 
@@ -100,6 +103,8 @@ func main() {
 	flag.IntVar(&o.thermalGain, "thermal-gain", -1, "Thermal gain (0=low, 1=high) to set")
 	flag.BoolVar(&o.shutter, "shutter", false, "Trigger manual thermal shutter calibration")
 	flag.IntVar(&o.weakThresh, "weak-threshold", -1, "Weak control threshold to set")
+	flag.StringVar(&o.extAction, "ext-action", "sport-mode", "Extended config action: sport-mode, follow-speed, vbr, sub-sync-rec, auto-record, camera-label, ir-zoom-link, imu-cali, acc-cali")
+	flag.IntVar(&o.extVal, "ext-val", 50, "Numeric value for extended config actions (e.g. follow-speed 1..100)")
 
 	flag.Parse()
 
@@ -288,6 +293,8 @@ func dispatchCommand(ctx context.Context, client *siyi.Client, o cliOpts) error 
 		return cmdAI(ctx, client, o)
 	case "thermal":
 		return cmdThermal(ctx, client, o)
+	case "ext":
+		return cmdExtended(ctx, client, o)
 	case "format":
 		ok, err := client.FormatSDCard(ctx)
 		if err != nil {
@@ -585,5 +592,36 @@ func cmdThermal(ctx context.Context, client *siyi.Client, o cliOpts) error {
 	if tg, err := client.GetGlobalTemp(ctx, models.TempMeasureOnce); err == nil {
 		fmt.Printf("Global Temp: Min=%.2f°C Max=%.2f°C\n", tg.MinC, tg.MaxC)
 	}
+	return nil
+}
+
+func cmdExtended(ctx context.Context, client *siyi.Client, o cliOpts) error {
+	var frame assistant.Frame
+	switch strings.ToLower(strings.TrimSpace(o.extAction)) {
+	case "sport-mode":
+		frame = assistant.BuildSetSportMode(o.on)
+	case "follow-speed":
+		frame = assistant.BuildSetFollowSpeed(uint8(o.extVal))
+	case "vbr":
+		frame = assistant.BuildSetCameraVBR(o.on)
+	case "sub-sync-rec":
+		frame = assistant.BuildSetSubStreamSyncRec(o.on)
+	case "auto-record":
+		frame = assistant.BuildSetAutoRecordOnBoot(o.on)
+	case "camera-label":
+		frame = assistant.BuildSetCameraLabel(o.on)
+	case "ir-zoom-link":
+		frame = assistant.BuildSetIRZoomLinkage(o.on)
+	case "imu-cali":
+		frame = assistant.BuildIMUGyroCalibration(uint8(o.extVal))
+	case "acc-cali":
+		frame = assistant.BuildACCCalibration(uint8(o.extVal))
+	default:
+		return fmt.Errorf("unknown ext-action: %s", o.extAction)
+	}
+	if err := client.SendRaw(ctx, frame.Encode()); err != nil {
+		return fmt.Errorf("send extended command failed: %w", err)
+	}
+	fmt.Printf("Extended command %s dispatched (on=%v, val=%d).\n", o.extAction, o.on, o.extVal)
 	return nil
 }
