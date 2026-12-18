@@ -1688,11 +1688,11 @@ func (s *Server) runFFmpegMJPEG(ctx context.Context, ffmpegPath, rtspURL string)
 		}
 
 		attemptCtx, attemptCancel := context.WithCancel(ctx)
+		var stderrBuf bytes.Buffer
 		cmd := exec.CommandContext(attemptCtx, ffmpegPath,
 			"-hide_banner",
 			"-loglevel", "error",
 			"-rtsp_transport", "tcp",
-			"-rw_timeout", "5000000",
 			"-fflags", "+nobuffer+discardcorrupt",
 			"-flags", "low_delay",
 			"-err_detect", "ignore_err",
@@ -1706,6 +1706,7 @@ func (s *Server) runFFmpegMJPEG(ctx context.Context, ffmpegPath, rtspURL string)
 			"-r", "20",
 			"pipe:1",
 		)
+		cmd.Stderr = &stderrBuf
 
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
@@ -1759,7 +1760,11 @@ func (s *Server) runFFmpegMJPEG(ctx context.Context, ffmpegPath, rtspURL string)
 		s.readMJPEGStream(stdout)
 		close(watchdogDone)
 		attemptCancel()
-		_ = cmd.Wait()
+		if err := cmd.Wait(); err != nil && ctx.Err() == nil {
+			if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
+				s.logger.Warn("ffmpeg exited", "rtsp_url", rtspURL, "err", err, "stderr", msg)
+			}
+		}
 
 		select {
 		case <-ctx.Done():
