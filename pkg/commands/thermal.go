@@ -132,15 +132,13 @@ func EncodeSetPseudoColor(color models.PseudoColor) []byte {
 }
 
 // DecodeSetPseudoColorAck parses 1-byte response for command 0x1B.
+// Cameras echo the active palette ID (including 0x00 for WhiteHot).
 func DecodeSetPseudoColorAck(payload []byte) error {
 	if len(payload) != 1 {
 		return &protocol.MalformedPayloadError{
 			CmdID:  protocol.CmdSetPseudoColor,
 			Reason: fmt.Sprintf("expected 1 byte, got %d", len(payload)),
 		}
-	}
-	if payload[0] == 0 {
-		return &ResponseError{CmdID: protocol.CmdSetPseudoColor, Sta: payload[0]}
 	}
 	return nil
 }
